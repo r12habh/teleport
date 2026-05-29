@@ -1836,6 +1836,9 @@ func applyResources(ctx context.Context, service *Services, resources []types.Re
 		// need to RegisterResourceUnmarshaler() your resource.
 		switch r := resource.(type) {
 		case types.ProvisionToken:
+			if err := validateProvisionToken(r); err != nil {
+				return trace.Wrap(err)
+			}
 			err = service.UpsertToken(ctx, r)
 		case types.User:
 			err = services.ValidateUserRoles(ctx, r, service)
