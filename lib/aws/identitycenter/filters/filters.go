@@ -17,115 +17,128 @@
 package filters
 
 import (
-	"context"
-	"log/slog"
-
 	"github.com/gravitational/trace"
 
 	"github.com/gravitational/teleport/api/types"
 	"github.com/gravitational/teleport/lib/utils"
-	logutils "github.com/gravitational/teleport/lib/utils/log"
 )
 
-// New creates a new Filters instance from the supplied [types.AWSICResourceFilter]s.
-func New(filters []*types.AWSICResourceFilter) (Filters, error) {
-	out := Filters(filters)
-	if err := out.validate(); err != nil {
+type matcherFn[T any] func(T, Params[T]) bool
+
+func newIDMatcher[T any](id string) matcherFn[T] {
+	return func(item T, params Params[T]) bool {
+		return params.GetID != nil && params.GetID(item) == id
+	}
+}
+
+func newRegexNameMatcher[T any](nameRegex string) (matcherFn[T], error) {
+	re, err := utils.CompileExpression(nameRegex)
+	if err != nil {
 		return nil, trace.Wrap(err)
 	}
+	return func(item T, params Params[T]) bool {
+		return params.GetName != nil && re.MatchString(params.GetName(item))
+	}, nil
+}
+
+// Filters is a set of subFilters that recognize which Identity Center resources
+// to manage.
+type Filters[T any] struct {
+	include []matcherFn[T]
+	exclude []matcherFn[T]
+}
+
+// Validate asserts the supplied collection protobuf `AWSICResourceFilter` objects
+// represent a valid filter.
+func Validate(inputFilters []*types.AWSICResourceFilter) error {
+	_, err := New[any](inputFilters)
+	return trace.Wrap(err)
+}
+
+// New compiles a new [Filters] instance from the supplied collection of
+// [types.AWSICResourceFilter] objects.
+func New[T any](inputFilters []*types.AWSICResourceFilter) (Filters[T], error) {
+	var out Filters[T]
+
+	for _, filter := range inputFilters {
+		switch include := filter.Include.(type) {
+		case *types.AWSICResourceFilter_NameRegex:
+			matcher, err := newRegexNameMatcher[T](include.NameRegex)
+			if err != nil {
+				return Filters[T]{}, trace.Wrap(err)
+			}
+			out.include = append(out.include, matcher)
+
+		case *types.AWSICResourceFilter_Id:
+			out.include = append(out.include, newIDMatcher[T](include.Id))
+
+		case nil:
+
+		default:
+			return Filters[T]{}, trace.BadParameter("unsupported include subfilter type: %T", include)
+		}
+
+		switch exclude := filter.Exclude.(type) {
+		case *types.AWSICResourceFilter_ExcludeNameRegex:
+			matcher, err := newRegexNameMatcher[T](exclude.ExcludeNameRegex)
+			if err != nil {
+				return Filters[T]{}, trace.Wrap(err)
+			}
+			out.exclude = append(out.exclude, matcher)
+
+		case *types.AWSICResourceFilter_ExcludeId:
+			out.exclude = append(out.exclude, newIDMatcher[T](exclude.ExcludeId))
+
+		case nil:
+
+		default:
+			return Filters[T]{}, trace.BadParameter("unsupported exclude subfilter type: %T", exclude)
+		}
+	}
+
 	return out, nil
 }
 
-// Filters is a collection of filters.
-type Filters []*types.AWSICResourceFilter
-
-// validate validates the filters.
-func (f Filters) validate() error {
-	for _, v := range f {
-		switch v.Include.(type) {
-		case *types.AWSICResourceFilter_NameRegex:
-			if _, err := utils.CompileExpression(v.GetNameRegex()); err != nil {
-				return trace.Wrap(err)
-			}
-		}
-		switch v.Exclude.(type) {
-		case *types.AWSICResourceFilter_ExcludeNameRegex:
-			if _, err := utils.CompileExpression(v.GetExcludeNameRegex()); err != nil {
-				return trace.Wrap(err)
-			}
-		}
-	}
-	return nil
-}
-
-// Params is a collection of filter parameters.
-// It contains the items to filter, and functions to get the name and ID of an item.
+// Params holds extractor functions for the given type
 type Params[T any] struct {
-	// Items is the items to filter.
-	Items []T
 	// GetName is a function that gets the name of an item.
 	GetName func(T) string
 	// GetID is a function that gets the ID of an item.
 	GetID func(T) string
 }
 
-// Filter filters items based on the filters and parameters.
-func Filter[T any](filters Filters, params Params[T]) []T {
-	if len(filters) == 0 {
-		return params.Items
+// Filter filters items based on the filters and parameters. Exclude filters are
+// always applied first, regardless of the order the filters were defined in the
+// plugin settings.
+func (fs *Filters[T]) Filter(items []T, params Params[T]) []T {
+	if len(fs.include) == 0 && len(fs.exclude) == 0 {
+		return items
 	}
-	var out []T
-	for _, item := range params.Items {
-		if matchesFilters(item, filters, params) {
+
+	out := make([]T, 0, len(items))
+	for _, item := range items {
+		if fs.includeItem(item, params) {
 			out = append(out, item)
 		}
 	}
 	return out
 }
 
-func matchesFilters[T any](item T, filters Filters, params Params[T]) bool {
-	hasInclude := false
-	for _, filter := range filters {
-		if filter.Exclude == nil {
-			continue
-		}
-		switch v := filter.Exclude.(type) {
-		case *types.AWSICResourceFilter_ExcludeId:
-			if params.GetID != nil && params.GetID(item) == v.ExcludeId {
-				return false
-			}
-		case *types.AWSICResourceFilter_ExcludeNameRegex:
-			if params.GetName != nil {
-				compiledExclude, err := utils.CompileExpression(v.ExcludeNameRegex)
-				if err == nil && compiledExclude.MatchString(params.GetName(item)) {
-					return false
-				}
-			}
-		default:
-			slog.ErrorContext(context.Background(), "AWSSyncFilter skipping unsupported exclude filter type", "type", logutils.TypeAttr(v))
+func (fs *Filters[T]) includeItem(item T, params Params[T]) bool {
+	for _, exclude := range fs.exclude {
+		if exclude(item, params) {
+			return false
 		}
 	}
 
-	for _, filter := range filters {
-		if filter.Include == nil {
-			continue
-		}
-		hasInclude = true
-		switch v := filter.Include.(type) {
-		case *types.AWSICResourceFilter_Id:
-			if params.GetID != nil && params.GetID(item) == v.Id {
-				return true
-			}
-		case *types.AWSICResourceFilter_NameRegex:
-			if params.GetName != nil {
-				compiledFilter, err := utils.CompileExpression(v.NameRegex)
-				if err == nil && compiledFilter.MatchString(params.GetName(item)) {
-					return true
-				}
-			}
-		default:
-			slog.ErrorContext(context.Background(), "AWSSyncFilter unsupported filter type encountered. Filter will be skipped.", "type", logutils.TypeAttr(v))
+	if len(fs.include) == 0 {
+		return true
+	}
+
+	for _, include := range fs.include {
+		if include(item, params) {
+			return true
 		}
 	}
-	return !hasInclude
+	return false
 }
