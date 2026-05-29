@@ -23,76 +23,91 @@ import (
 	"github.com/gravitational/teleport/lib/utils"
 )
 
-type matcherFn[T any] func(T, Params[T]) bool
+// filterItem collects values that the filters operate on so that we ca use the
+// same matchers for multiple types without having to complicate things with
+// generics everywhere.
+type filterItem struct {
+	hasID bool
+	id    string
 
-func newIDMatcher[T any](id string) matcherFn[T] {
-	return func(item T, params Params[T]) bool {
-		return params.GetID != nil && params.GetID(item) == id
+	hasName bool
+	name    string
+}
+
+// matcherFn defines the signature of a predicate over a [filterItem]
+type matcherFn func(*filterItem) bool
+
+// newIDMatcher creates a new matcherFn for exact matching of IDs
+func newIDMatcher(id string) matcherFn {
+	return func(item *filterItem) bool {
+		return item.hasID && item.id == id
 	}
 }
 
-func newRegexNameMatcher[T any](nameRegex string) (matcherFn[T], error) {
+// newRegexNameMatcher creates new matcherFn for pattern-based matching of
+// item names.
+func newRegexNameMatcher(nameRegex string) (matcherFn, error) {
 	re, err := utils.CompileExpression(nameRegex)
 	if err != nil {
 		return nil, trace.Wrap(err)
 	}
-	return func(item T, params Params[T]) bool {
-		return params.GetName != nil && re.MatchString(params.GetName(item))
+	return func(item *filterItem) bool {
+		return item.hasName && re.MatchString(item.name)
 	}, nil
 }
 
 // Filters is a set of subFilters that recognize which Identity Center resources
 // to manage.
-type Filters[T any] struct {
-	include []matcherFn[T]
-	exclude []matcherFn[T]
+type Filters struct {
+	include []matcherFn
+	exclude []matcherFn
 }
 
 // Validate asserts the supplied collection protobuf `AWSICResourceFilter` objects
 // represent a valid filter.
 func Validate(inputFilters []*types.AWSICResourceFilter) error {
-	_, err := New[any](inputFilters)
+	_, err := New(inputFilters)
 	return trace.Wrap(err)
 }
 
 // New compiles a new [Filters] instance from the supplied collection of
 // [types.AWSICResourceFilter] objects.
-func New[T any](inputFilters []*types.AWSICResourceFilter) (Filters[T], error) {
-	var out Filters[T]
+func New(inputFilters []*types.AWSICResourceFilter) (Filters, error) {
+	var out Filters
 
 	for _, filter := range inputFilters {
 		switch include := filter.Include.(type) {
 		case *types.AWSICResourceFilter_NameRegex:
-			matcher, err := newRegexNameMatcher[T](include.NameRegex)
+			matcher, err := newRegexNameMatcher(include.NameRegex)
 			if err != nil {
-				return Filters[T]{}, trace.Wrap(err)
+				return Filters{}, trace.Wrap(err)
 			}
 			out.include = append(out.include, matcher)
 
 		case *types.AWSICResourceFilter_Id:
-			out.include = append(out.include, newIDMatcher[T](include.Id))
+			out.include = append(out.include, newIDMatcher(include.Id))
 
 		case nil:
 
 		default:
-			return Filters[T]{}, trace.BadParameter("unsupported include subfilter type: %T", include)
+			return Filters{}, trace.BadParameter("unsupported include subfilter type: %T", include)
 		}
 
 		switch exclude := filter.Exclude.(type) {
 		case *types.AWSICResourceFilter_ExcludeNameRegex:
-			matcher, err := newRegexNameMatcher[T](exclude.ExcludeNameRegex)
+			matcher, err := newRegexNameMatcher(exclude.ExcludeNameRegex)
 			if err != nil {
-				return Filters[T]{}, trace.Wrap(err)
+				return Filters{}, trace.Wrap(err)
 			}
 			out.exclude = append(out.exclude, matcher)
 
 		case *types.AWSICResourceFilter_ExcludeId:
-			out.exclude = append(out.exclude, newIDMatcher[T](exclude.ExcludeId))
+			out.exclude = append(out.exclude, newIDMatcher(exclude.ExcludeId))
 
 		case nil:
 
 		default:
-			return Filters[T]{}, trace.BadParameter("unsupported exclude subfilter type: %T", exclude)
+			return Filters{}, trace.BadParameter("unsupported exclude subfilter type: %T", exclude)
 		}
 	}
 
@@ -107,26 +122,39 @@ type Params[T any] struct {
 	GetID func(T) string
 }
 
-// Filter filters items based on the filters and parameters. Exclude filters are
-// always applied first, regardless of the order the filters were defined in the
-// plugin settings.
-func (fs *Filters[T]) Filter(items []T, params Params[T]) []T {
-	if len(fs.include) == 0 && len(fs.exclude) == 0 {
+// FilterItems applies the supplied filter stack to a collection of items,
+// returning the filtered set. Note that Exclude rules are applied first
+// regardless of the order the filters were defined in the original protobuf
+// filter objects.
+func FilterItems[T any](filters *Filters, items []T, params Params[T]) []T {
+	if len(filters.include) == 0 && len(filters.exclude) == 0 {
 		return items
+	}
+
+	filterValues := filterItem{
+		hasID:   params.GetID != nil,
+		hasName: params.GetName != nil,
 	}
 
 	out := make([]T, 0, len(items))
 	for _, item := range items {
-		if fs.includeItem(item, params) {
+		if filterValues.hasID {
+			filterValues.id = params.GetID(item)
+		}
+		if filterValues.hasName {
+			filterValues.name = params.GetName(item)
+		}
+
+		if filters.includeItem(&filterValues) {
 			out = append(out, item)
 		}
 	}
 	return out
 }
 
-func (fs *Filters[T]) includeItem(item T, params Params[T]) bool {
+func (fs *Filters) includeItem(item *filterItem) bool {
 	for _, exclude := range fs.exclude {
-		if exclude(item, params) {
+		if exclude(item) {
 			return false
 		}
 	}
@@ -136,7 +164,7 @@ func (fs *Filters[T]) includeItem(item T, params Params[T]) bool {
 	}
 
 	for _, include := range fs.include {
-		if include(item, params) {
+		if include(item) {
 			return true
 		}
 	}

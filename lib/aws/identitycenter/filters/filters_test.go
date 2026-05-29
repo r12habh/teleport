@@ -194,10 +194,10 @@ func TestFilterItems(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			filterUnderTest, err := New[TestItem](tt.filters)
+			filterUnderTest, err := New(tt.filters)
 			require.NoError(t, err)
 
-			result := filterUnderTest.Filter(items, tt.params)
+			result := FilterItems(&filterUnderTest, items, tt.params)
 			assert.ElementsMatch(t, tt.expected, result)
 		})
 	}
@@ -229,7 +229,7 @@ func TestPoorlyFormedFiltersAreAnError(t *testing.T) {
 	for _, test := range testCases {
 		t.Run(test.name, func(t *testing.T) {
 			test.errorAssertion(t, Validate(test.filters))
-			_, err := New[any](test.filters)
+			_, err := New(test.filters)
 			test.errorAssertion(t, err)
 		})
 	}
