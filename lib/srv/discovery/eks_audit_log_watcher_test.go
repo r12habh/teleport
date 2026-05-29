@@ -86,7 +86,7 @@ func TestEKSAuditLogWatcher_Reconcile(t *testing.T) {
 		require.NoError(t, err)
 
 		// Send a single cluster1 to the watcher to reconcile
-		cluster1 := &accessgraphv1alpha.AWSEKSClusterV1{Arn: "test-arn"}
+		cluster1 := accessgraphv1alpha.AWSEKSClusterV1_builder{Arn: "test-arn"}.Build()
 		fetcher1 := &aws_sync.Fetcher{}
 		watcher.Reconcile(ctx, []eksAuditLogCluster{{fetcher1, cluster1}})
 		synctest.Wait()
@@ -101,7 +101,7 @@ func TestEKSAuditLogWatcher_Reconcile(t *testing.T) {
 		require.Equal(t, 1, fetcherTracker.newCount)
 
 		// Add another cluster
-		cluster2 := &accessgraphv1alpha.AWSEKSClusterV1{Arn: "test-arn2"}
+		cluster2 := accessgraphv1alpha.AWSEKSClusterV1_builder{Arn: "test-arn2"}.Build()
 		fetcher2 := &aws_sync.Fetcher{}
 		watcher.Reconcile(ctx, []eksAuditLogCluster{{fetcher1, cluster1}, {fetcher2, cluster2}})
 		synctest.Wait()
@@ -166,7 +166,7 @@ func TestEKSAuditLogWatcher_ReconcileWhileDisabled(t *testing.T) {
 		require.NotNil(t, clientStream.sentReqs[0].GetConfig())
 
 		// Send a single cluster1 to the watcher to reconcile
-		cluster1 := &accessgraphv1alpha.AWSEKSClusterV1{Arn: "test-arn"}
+		cluster1 := accessgraphv1alpha.AWSEKSClusterV1_builder{Arn: "test-arn"}.Build()
 		fetcher1 := &aws_sync.Fetcher{}
 		watcher.Reconcile(ctx, []eksAuditLogCluster{{fetcher1, cluster1}})
 		synctest.Wait()
@@ -210,12 +210,12 @@ func (fft *fakeFetcherTracker) newFetcher(
 		cleanup: func() {
 			fft.mu.Lock()
 			defer fft.mu.Unlock()
-			delete(fft.fetchers, cluster.Arn)
+			delete(fft.fetchers, cluster.GetArn())
 		},
 	}
 	fft.mu.Lock()
 	defer fft.mu.Unlock()
-	fft.fetchers[cluster.Arn] = f
+	fft.fetchers[cluster.GetArn()] = f
 	fft.newCount++
 	return f
 }
